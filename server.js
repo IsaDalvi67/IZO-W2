@@ -1,0 +1,18 @@
+require("dotenv").config();
+const express=require("express"),helmet=require("helmet"),cors=require("cors"),rateLimit=require("express-rate-limit"),bcrypt=require("bcryptjs"),Database=require("better-sqlite3"),crypto=require("crypto"),path=require("path");
+const app=express(),db=new Database(path.join(__dirname,"w2.sqlite")),PORT=process.env.PORT||3102,ADMIN=process.env.ADMIN_KEY||"",W1=process.env.W1_PUBLIC_URL||"http://localhost:3101",W2=process.env.W2_PUBLIC_URL||`http://localhost:${PORT}`;
+db.pragma("journal_mode=WAL");db.exec(`CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT UNIQUE COLLATE NOCASE,email TEXT NOT NULL,password_hash TEXT NOT NULL,created_at INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS tickets(ticket_hash TEXT PRIMARY KEY,username TEXT NOT NULL,expires_at INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0);`);
+app.use(helmet({contentSecurityPolicy:false}));app.use(cors({origin:[W1,W2]}));app.use(express.json({limit:"20kb"}));app.use("/api",rateLimit({windowMs:60000,limit:40}));app.use(express.static(path.join(__dirname,"public")));
+const clean=x=>String(x||"").trim(),sha=x=>crypto.createHash("sha256").update(x).digest("hex"),now=()=>Date.now();
+function staff(req,res,next){if(!ADMIN||req.get("x-izo-admin-key")!==ADMIN)return res.status(401).json({error:"Staff access denied"});next();}
+app.get("/api/health",(q,s)=>s.json({ok:true,service:"I.Z.O Website 2"}));
+app.post("/api/staff/import",staff,async(req,res)=>{let b=req.body.bundle||{};if(b.format!=="IZO_ACCOUNT_IMPORT_V1"||!b.username||!b.email||!/^\\$2[aby]\\$/.test(b.password_hash||""))return res.status(400).json({error:"Invalid transfer bundle."});try{db.prepare("INSERT INTO accounts(username,email,password_hash,created_at) VALUES(?,?,?,?)").run(clean(b.username),clean(b.email).toLowerCase(),b.password_hash,now());try {
+ const mark=await fetch(`${W1}/api/staff/mark-verified`,{method:"POST",headers:{"Content-Type":"application/json","x-izo-admin-key":ADMIN},body:JSON.stringify({username:clean(b.username)})});
+ if(!mark.ok) console.warn("Imported to W2, but W1 status update failed.");
+ } catch(e) { console.warn("Imported to W2, but could not notify W1:",e.message); }
+ res.json({ok:true,message:"Account imported into Website 2. Website 1 verification status updated when reachable."})
+ }catch{return res.status(409).json({error:"Username already exists in Website 2."})}});
+app.post("/api/signin",async(req,res)=>{let u=clean(req.body.username),p=String(req.body.password||""),a=db.prepare("SELECT * FROM accounts WHERE username=? COLLATE NOCASE").get(u);if(!a||!(await bcrypt.compare(p,a.password_hash)))return res.status(401).json({error:"Username or password is incorrect."});const ticket=crypto.randomBytes(32).toString("base64url");db.prepare("INSERT INTO tickets(ticket_hash,username,expires_at) VALUES(?,?,?)").run(sha(ticket),a.username,now()+120000);res.json({ok:true,redirect:`${W1}/?izo_ticket=${encodeURIComponent(ticket)}`})});
+app.post("/api/consume-ticket",(req,res)=>{const t=clean(req.body.ticket);if(!t)return res.status(400).json({error:"Missing ticket"});const row=db.prepare("SELECT * FROM tickets WHERE ticket_hash=?").get(sha(t));if(!row||row.used||now()>row.expires_at)return res.status(401).json({error:"Login confirmation expired or already used."});db.prepare("UPDATE tickets SET used=1 WHERE ticket_hash=?").run(sha(t));res.json({ok:true,username:row.username})});
+app.get("*",(req,res)=>res.sendFile(path.join(__dirname,"public","index.html")));
+app.listen(PORT,()=>console.log(`W2 running on ${PORT}. Staff import: /staff.html`));
